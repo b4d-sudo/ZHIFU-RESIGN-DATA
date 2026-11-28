@@ -1160,7 +1160,8 @@ CREATE INDEX IF NOT EXISTS idx_resigned_absences_images
           <h1 className="text-lg font-bold text-slate-900">Shared database unavailable</h1>
           <p className="mt-2 text-sm text-slate-600">{authError}</p>
           <p className="mt-3 text-xs text-slate-500">
-            Check the Vercel environment variables and Neon database connection, then try again.
+            Set up .env.local for local development or Vercel environment variables for deployment,
+            then verify the Neon connection and try again.
           </p>
           <button
             type="button"
