@@ -24,13 +24,112 @@ import {
   Image as ImageIcon,
   UserPlus,
   ZoomIn,
-  ChevronLeft
+  ChevronLeft,
+  LogOut,
+  LockKeyhole
 } from 'lucide-react';
 
 // ============================================================================
 // NEON POSTGRESQL DATABASE CONFIGURATION & REFERENCE CONSTANTS
 // ============================================================================
-const DATABASE_MODE = 'Browser-local storage';
+const DATABASE_MODE = 'Shared Neon PostgreSQL';
+const LOCAL_RECORDS_KEY = 'resigned_employee_absences_v2';
+const MAX_RECORDS_REQUEST_BYTES = 3 * 1024 * 1024;
+const MAX_IMAGES_PER_RECORD_BYTES = 2 * 1024 * 1024;
+
+async function requestApi(url, options = {}) {
+  const response = await fetch(url, {
+    credentials: 'same-origin',
+    ...options
+  });
+  let payload = {};
+  try {
+    payload = await response.json();
+  } catch {
+    payload = {};
+  }
+  if (!response.ok) {
+    const error = new Error(payload.error || `Request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+
+async function saveRecordsToApi(records, insertOnly = false) {
+  const batches = [];
+  let batch = [];
+  for (const record of records) {
+    const candidate = [...batch, record];
+    const requestBody = JSON.stringify({ records: candidate, insertOnly });
+    if (new Blob([requestBody]).size > MAX_RECORDS_REQUEST_BYTES) {
+      if (batch.length === 0) {
+        throw new Error('An employee record has too many or too-large images to upload.');
+      }
+      batches.push(batch);
+      batch = [record];
+      if (
+        new Blob([JSON.stringify({ records: batch, insertOnly })]).size >
+        MAX_RECORDS_REQUEST_BYTES
+      ) {
+        throw new Error('An employee record has too many or too-large images to upload.');
+      }
+    } else {
+      batch = candidate;
+    }
+    if (batch.length >= 100) {
+      batches.push(batch);
+      batch = [];
+    }
+  }
+  if (batch.length > 0) batches.push(batch);
+
+  let result = { records: [] };
+  for (const recordsBatch of batches) {
+    result = await requestApi('/api/records', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ records: recordsBatch, insertOnly })
+    });
+  }
+  return result.records;
+}
+
+async function loadSharedRecords() {
+  const response = await requestApi('/api/records');
+  let records = response.records;
+  const legacyRecordsJson = localStorage.getItem(LOCAL_RECORDS_KEY);
+  if (legacyRecordsJson) {
+    const legacyRecords = JSON.parse(legacyRecordsJson);
+    if (!Array.isArray(legacyRecords)) {
+      throw new Error('The saved browser records are invalid and could not be migrated.');
+    }
+    if (legacyRecords.length > 0) {
+      const migratedRecords = legacyRecords.map((record) => ({
+        ...record,
+        id: /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          String(record.id || '')
+        )
+          ? record.id
+          : crypto.randomUUID(),
+        settlementStatus: 'Verified',
+        updatedAt: record.updatedAt || new Date().toISOString()
+      }));
+      localStorage.setItem(LOCAL_RECORDS_KEY, JSON.stringify(migratedRecords));
+      records = await saveRecordsToApi(migratedRecords, true);
+    }
+    localStorage.removeItem(LOCAL_RECORDS_KEY);
+  }
+  return records;
+}
+
+function normalizeRecords(records) {
+  return records.map((record) => ({
+    ...record,
+    settlementStatus: 'Verified',
+    totalDays: calculateDaysFromResignedUntilNow(record.resignationDate)
+  }));
+}
 
 const DEPARTMENTS = [
   'Engineering',
@@ -200,64 +299,125 @@ export default function App() {
     employeeName: ''
   });
 
-  // Core Records State (Always normalized so settlementStatus === 'Verified')
-  const [records, setRecords] = useState(() => {
-    try {
-      const saved = localStorage.getItem('resigned_employee_absences_v2');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed.map((r) => ({
-            ...r,
-            settlementStatus: 'Verified',
-            totalDays: calculateDaysFromResignedUntilNow(r.resignationDate)
-          }));
-        }
-      }
-    } catch (err) {
-      console.error('Failed to read local storage cache:', err);
-    }
-    return [];
-  });
+  // Shared records are loaded from the authenticated Neon API.
+  const [records, setRecords] = useState([]);
+  const [authStatus, setAuthStatus] = useState('checking');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [syncError, setSyncError] = useState('');
 
-  const persistRecordsToDatabase = useMemo(() => {
-    return (nextRecords) => {
-      try {
-        localStorage.setItem('resigned_employee_absences_v2', JSON.stringify(nextRecords));
-        return { ok: true, compactSaved: false };
-      } catch (err) {
-        console.warn('Full record payload exceeded storage quota, saving compact metadata:', err);
-        try {
-          const compactRecords = nextRecords.map((rec) => ({
-            ...rec,
-            images: Array.isArray(rec.images)
-              ? rec.images.map((img) => ({
-                  id: img.id,
-                  name: img.name,
-                  sizeKB: img.sizeKB,
-                  dataUrl: ''
-                }))
-              : []
-          }));
-          localStorage.setItem('resigned_employee_absences_v2', JSON.stringify(compactRecords));
-          return { ok: true, compactSaved: true };
-        } catch (fallbackErr) {
-          console.error('Failed to persist records to storage:', fallbackErr);
-          return { ok: false, compactSaved: false };
-        }
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    persistRecordsToDatabase(records);
-  }, [records, persistRecordsToDatabase]);
+  const persistRecordsToDatabase = async (recordsToSave, insertOnly = false) =>
+    normalizeRecords(await saveRecordsToApi(recordsToSave, insertOnly));
 
   const triggerToast = (msg) => {
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage((prev) => (prev === msg ? null : prev));
     }, 3600);
+  };
+
+  const refreshRecordsFromDatabase = async () => {
+    const response = await requestApi('/api/records');
+    setRecords(normalizeRecords(response.records));
+    setSyncError('');
+  };
+
+  useEffect(() => {
+    let active = true;
+    const initializeRecords = async () => {
+      try {
+        const session = await requestApi('/api/session');
+        if (!active) return;
+        if (!session.authenticated) {
+          setAuthStatus('signedOut');
+          return;
+        }
+        const sharedRecords = await loadSharedRecords();
+        if (!active) return;
+        setRecords(normalizeRecords(sharedRecords));
+        setAuthStatus('authenticated');
+        setAuthError('');
+      } catch (error) {
+        if (!active) return;
+        if (error.status === 401) {
+          setAuthStatus('signedOut');
+          return;
+        }
+        console.error('Failed to load shared employee records:', error);
+        setAuthError(error.message);
+        setAuthStatus('error');
+      }
+    };
+    initializeRecords();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated') return undefined;
+    let active = true;
+    let isRefreshing = false;
+    const refresh = async () => {
+      if (isRefreshing) return;
+      isRefreshing = true;
+      try {
+        await refreshRecordsFromDatabase();
+      } catch (error) {
+        if (!active) return;
+        if (error.status === 401) {
+          setRecords([]);
+          setAuthStatus('signedOut');
+        } else {
+          console.error('Failed to sync shared employee records:', error);
+          setSyncError(`Shared database sync failed: ${error.message}`);
+        }
+      } finally {
+        isRefreshing = false;
+      }
+    };
+    const timer = window.setInterval(refresh, 8000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [authStatus]);
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setIsAuthenticating(true);
+    setAuthError('');
+    try {
+      await requestApi('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: staffPassword })
+      });
+      const sharedRecords = await loadSharedRecords();
+      setRecords(normalizeRecords(sharedRecords));
+      setStaffPassword('');
+      setAuthStatus('authenticated');
+    } catch (error) {
+      console.error('Staff sign-in failed:', error);
+      setAuthError(error.message);
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await requestApi('/api/logout', { method: 'POST' });
+      setRecords([]);
+      setAuthStatus('signedOut');
+      setStaffPassword('');
+    } catch (error) {
+      console.error('Staff sign-out failed:', error);
+      triggerToast(`Could not sign out: ${error.message}`);
+    }
   };
 
   // Filter & Sort State
@@ -598,9 +758,21 @@ export default function App() {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
     if (files.length === 0) return;
+    const existingBytes = empUploadForm.images.reduce(
+      (total, image) => total + (Number(image.sizeKB) || 0) * 1024,
+      0
+    );
+    const selectedBytes = files.reduce((total, file) => total + file.size, 0);
+    if (existingBytes + selectedBytes > MAX_IMAGES_PER_RECORD_BYTES) {
+      setEmpUploadErrors((prev) => ({
+        ...prev,
+        images: 'Images must total 2 MB or less per employee record.'
+      }));
+      return;
+    }
 
     const readFileAsDataUrl = (file) =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () =>
           resolve({
@@ -609,17 +781,22 @@ export default function App() {
             sizeKB: Math.max(1, Math.round(file.size / 1024)),
             dataUrl: String(reader.result || '')
           });
-        reader.onerror = () => resolve(null);
+        reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
         reader.readAsDataURL(file);
       });
 
-    const loaded = (await Promise.all(files.map(readFileAsDataUrl))).filter(Boolean);
-    setEmpUploadForm((prev) => ({
-      ...prev,
-      images: [...prev.images, ...loaded]
-    }));
-    if (empUploadErrors.images) {
-      setEmpUploadErrors((prev) => ({ ...prev, images: undefined }));
+    try {
+      const loaded = await Promise.all(files.map(readFileAsDataUrl));
+      setEmpUploadForm((prev) => ({
+        ...prev,
+        images: [...prev.images, ...loaded]
+      }));
+      if (empUploadErrors.images) {
+        setEmpUploadErrors((prev) => ({ ...prev, images: undefined }));
+      }
+    } catch (error) {
+      console.error('Failed to read employee images:', error);
+      setEmpUploadErrors((prev) => ({ ...prev, images: error.message }));
     }
   };
 
@@ -630,7 +807,7 @@ export default function App() {
     }));
   };
 
-  const handleConfirmEmployeeUpload = (e) => {
+  const handleConfirmEmployeeUpload = async (e) => {
     e.preventDefault();
     const errors = {};
     if (!empUploadForm.employeeName.trim()) {
@@ -665,7 +842,7 @@ export default function App() {
           ];
 
     const newRecord = {
-      id: `REC-${Date.now()}`,
+      id: crypto.randomUUID(),
       employeeId: cleanId,
       fullName: cleanName,
       department: 'Human Resources',
@@ -681,9 +858,14 @@ export default function App() {
       updatedAt: new Date().toISOString()
     };
 
-    const nextRecords = [newRecord, ...records];
-    const saveResult = persistRecordsToDatabase(nextRecords);
-    setRecords(nextRecords);
+    try {
+      const savedRecords = await persistRecordsToDatabase([newRecord]);
+      setRecords(savedRecords);
+    } catch (error) {
+      console.error('Failed to save employee information:', error);
+      triggerToast(`Could not save employee information: ${error.message}`);
+      return;
+    }
     setFilterAbsenceType(chosenType);
     setActiveTab('dashboard');
     setEmpUploadForm({
@@ -695,11 +877,7 @@ export default function App() {
     });
     setEmpUploadErrors({});
     setIsUploadModalOpen(false);
-    triggerToast(
-      saveResult.compactSaved
-        ? `Saved ${cleanName} (large images compressed for storage).`
-        : `Saved ${cleanName} to database.`
-    );
+    triggerToast(`Saved ${cleanName} to the shared database.`);
   };
 
   const openLightbox = (images, currentIndex = 0, employeeName = '') => {
@@ -725,38 +903,44 @@ export default function App() {
     setEditForm({ ...record });
   };
 
-  const handleSaveEditedRecord = (e) => {
+  const handleSaveEditedRecord = async (e) => {
     e.preventDefault();
     if (!editForm || !editForm.fullName.trim()) return;
     const updatedDays = calculateDaysFromResignedUntilNow(editForm.resignationDate);
-    const nextRecords = records.map((rec) =>
-      rec.id === editForm.id
-        ? {
-            ...rec,
-            ...editForm,
-            fullName: editForm.fullName.trim(),
-            totalDays: updatedDays,
-            settlementStatus: 'Verified',
-            updatedAt: new Date().toISOString()
-          }
-        : rec
-    );
-    persistRecordsToDatabase(nextRecords);
-    setRecords(nextRecords);
-    setIsEditingRecord(false);
-    triggerToast(`Updated ${editForm.fullName} in database.`);
+    const updatedRecord = {
+      ...editForm,
+      fullName: editForm.fullName.trim(),
+      totalDays: updatedDays,
+      settlementStatus: 'Verified',
+      updatedAt: new Date().toISOString()
+    };
+    try {
+      const savedRecords = await persistRecordsToDatabase([updatedRecord]);
+      setRecords(savedRecords);
+      setIsEditingRecord(false);
+      triggerToast(`Updated ${editForm.fullName} in the shared database.`);
+    } catch (error) {
+      console.error('Failed to update employee record:', error);
+      triggerToast(`Could not update employee record: ${error.message}`);
+    }
   };
 
-  const handleDeleteRecord = (id) => {
+  const handleDeleteRecord = async (id) => {
     const target = records.find((r) => r.id === id);
-    const nextRecords = records.filter((r) => r.id !== id);
-    persistRecordsToDatabase(nextRecords);
-    setRecords(nextRecords);
-    if (selectedRecordId === id) {
-      setSelectedRecordId(null);
-      setIsEditingRecord(false);
+    try {
+      const result = await requestApi(`/api/records?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+      setRecords(normalizeRecords(result.records));
+      if (selectedRecordId === id) {
+        setSelectedRecordId(null);
+        setIsEditingRecord(false);
+      }
+      triggerToast(`Removed ${target?.fullName || 'record'} from the shared database.`);
+    } catch (error) {
+      console.error('Failed to remove employee record:', error);
+      triggerToast(`Could not remove employee record: ${error.message}`);
     }
-    triggerToast(`Removed ${target?.fullName || 'record'} from database.`);
   };
 
   const handleDownloadSampleCSV = () => {
@@ -827,20 +1011,24 @@ export default function App() {
     reader.readAsText(file);
   };
 
-  const handleCommitCSVRows = () => {
+  const handleCommitCSVRows = async () => {
     if (csvPreviewRows.length === 0) return;
-    const committed = csvPreviewRows.map((r, i) => ({
+    const committed = csvPreviewRows.map((r) => ({
       ...r,
-      id: `REC-CSV-${Date.now()}-${i}`,
+      id: crypto.randomUUID(),
       updatedAt: new Date().toISOString()
     }));
-    const nextRecords = [...committed, ...records];
-    persistRecordsToDatabase(nextRecords);
-    setRecords(nextRecords);
-    setCsvPreviewRows([]);
-    setCsvFileName('');
-    setActiveTab('dashboard');
-    triggerToast(`Committed ${committed.length} CSV record(s) to database.`);
+    try {
+      const savedRecords = await persistRecordsToDatabase(committed);
+      setRecords(savedRecords);
+      setCsvPreviewRows([]);
+      setCsvFileName('');
+      setActiveTab('dashboard');
+      triggerToast(`Committed ${committed.length} CSV record(s) to the shared database.`);
+    } catch (error) {
+      console.error('Failed to import CSV records:', error);
+      triggerToast(`Could not import CSV records: ${error.message}`);
+    }
   };
 
   const handleSingleDateChange = (field, value) => {
@@ -854,14 +1042,14 @@ export default function App() {
     }));
   };
 
-  const handleSingleSubmit = (e) => {
+  const handleSingleSubmit = async (e) => {
     e.preventDefault();
     if (!singleForm.employeeId.trim() || !singleForm.fullName.trim()) {
       triggerToast('Please enter both Employee ID and Full Name.');
       return;
     }
     const newRecord = {
-      id: `REC-${Math.floor(1000 + Math.random() * 9000)}`,
+      id: crypto.randomUUID(),
       employeeId: singleForm.employeeId.trim().toUpperCase(),
       fullName: singleForm.fullName.trim(),
       department: singleForm.department,
@@ -886,9 +1074,14 @@ export default function App() {
       ],
       updatedAt: new Date().toISOString()
     };
-    const nextRecords = [newRecord, ...records];
-    persistRecordsToDatabase(nextRecords);
-    setRecords(nextRecords);
+    try {
+      const savedRecords = await persistRecordsToDatabase([newRecord]);
+      setRecords(savedRecords);
+    } catch (error) {
+      console.error('Failed to save employee record:', error);
+      triggerToast(`Could not save employee record: ${error.message}`);
+      return;
+    }
     setFilterAbsenceType(singleForm.absenceType);
     setSingleForm((prev) => ({
       ...prev,
@@ -897,17 +1090,15 @@ export default function App() {
       hrNotes: ''
     }));
     setActiveTab('dashboard');
-    triggerToast(`Saved ${newRecord.fullName} to database.`);
+    triggerToast(`Saved ${newRecord.fullName} to the shared database.`);
   };
 
   // ==========================================================================
   // SQL SCHEMA & DATABASE REFERENCE SNIPPETS
   // ==========================================================================
   const neonSchemaSql = `-- Neon PostgreSQL Schema for Resigned Employee Absence & Final Settlement Ledger
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-
 CREATE TABLE IF NOT EXISTS resigned_employee_absences (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY,
     employee_id VARCHAR(32) NOT NULL,
     full_name VARCHAR(150) NOT NULL,
     department VARCHAR(100) NOT NULL,
@@ -939,19 +1130,92 @@ CREATE INDEX IF NOT EXISTS idx_resigned_absences_images
     triggerToast('Neon PostgreSQL DDL copied to clipboard.');
   };
 
-  const handleResetDemoData = () => {
-    setRecords([]);
+  const handleResetDemoData = async () => {
+    if (!window.confirm('Delete every shared employee record? This cannot be undone.')) return;
     try {
-      localStorage.removeItem('resigned_employee_absences_v2');
-    } catch (err) {
-      console.error('Failed to clear local storage cache:', err);
+      const result = await requestApi('/api/records?all=true', { method: 'DELETE' });
+      setRecords(normalizeRecords(result.records));
+      triggerToast('Cleared all shared employee records.');
+    } catch (error) {
+      console.error('Failed to clear shared employee records:', error);
+      triggerToast(`Could not clear shared records: ${error.message}`);
     }
-    triggerToast('Cleared all records; showing database records only.');
   };
 
   // ==========================================================================
   // RENDER
   // ==========================================================================
+  if (authStatus === 'checking') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#f6f8fb] px-4">
+        <p className="text-sm font-semibold text-slate-600">Connecting to the shared staff database…</p>
+      </div>
+    );
+  }
+
+  if (authStatus === 'error') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#f6f8fb] px-4">
+        <div className="w-full max-w-md rounded-2xl border border-rose-200 bg-white p-7 shadow-lg">
+          <h1 className="text-lg font-bold text-slate-900">Shared database unavailable</h1>
+          <p className="mt-2 text-sm text-slate-600">{authError}</p>
+          <p className="mt-3 text-xs text-slate-500">
+            Check the Vercel environment variables and Neon database connection, then try again.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-5 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500"
+          >
+            Retry connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus === 'signedOut') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#f6f8fb] px-4">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-7 shadow-lg"
+        >
+          <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+            <LockKeyhole className="h-6 w-6" />
+          </div>
+          <h1 className="text-xl font-bold text-slate-950">Staff sign in</h1>
+          <p className="mt-1 text-sm text-slate-500">
+            Enter the shared staff password to access employee records.
+          </p>
+          <label className="mt-6 block text-xs font-bold uppercase tracking-wider text-slate-700">
+            Staff password
+            <input
+              type="password"
+              autoComplete="current-password"
+              required
+              value={staffPassword}
+              onChange={(e) => setStaffPassword(e.target.value)}
+              className="mt-2 w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm font-normal normal-case tracking-normal outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+            />
+          </label>
+          {authError && (
+            <p role="alert" className="mt-3 text-sm font-medium text-rose-600">
+              {authError}
+            </p>
+          )}
+          <button
+            type="submit"
+            disabled={isAuthenticating}
+            className="mt-5 w-full rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-wait disabled:opacity-60"
+          >
+            {isAuthenticating ? 'Signing in…' : 'Sign in'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#f6f8fb] text-slate-900 font-sans antialiased selection:bg-indigo-600 selection:text-white">
       {/* ==================================================================== */}
@@ -1431,7 +1695,7 @@ CREATE INDEX IF NOT EXISTS idx_resigned_absences_images
                 </h1>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200/90 bg-emerald-50/90 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 shadow-2xs">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  Local Browser Storage
+                  Shared Staff Database
                 </span>
               </div>
               <p className="text-xs font-medium text-slate-500">
@@ -1490,6 +1754,14 @@ CREATE INDEX IF NOT EXISTS idx_resigned_absences_images
                 <span>Database &amp; Schema</span>
               </button>
             </nav>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+            >
+              <LogOut className="h-4 w-4" />
+              <span>Sign out</span>
+            </button>
           </div>
         </div>
       </header>
@@ -1498,6 +1770,28 @@ CREATE INDEX IF NOT EXISTS idx_resigned_absences_images
       {/* MAIN CONTENT CONTAINER                                               */}
       {/* ==================================================================== */}
       <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+        {syncError && (
+          <div
+            role="alert"
+            className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+          >
+            <span>{syncError}</span>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await refreshRecordsFromDatabase();
+                } catch (error) {
+                  console.error('Manual database sync failed:', error);
+                  setSyncError(`Shared database sync failed: ${error.message}`);
+                }
+              }}
+              className="font-semibold underline underline-offset-2"
+            >
+              Retry sync
+            </button>
+          </div>
+        )}
         {/* ================================================================== */}
         {/* TAB 1: DASHBOARD & REVIEW                                          */}
         {/* ================================================================== */}
@@ -2087,7 +2381,7 @@ CREATE INDEX IF NOT EXISTS idx_resigned_absences_images
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Reset Sample Data</span>
+                    <span>Clear Shared Records</span>
                   </button>
                 </div>
               </div>
